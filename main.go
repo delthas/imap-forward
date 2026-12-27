@@ -232,14 +232,19 @@ func run(c *Config) error {
 		}()
 		select {
 		case err := <-errCh:
+			close(idleCh)
 			if err != nil {
 				return err
 			}
 		case <-updateCh:
+			close(idleCh)
+			if err := <-errCh; err != nil {
+				return err
+			}
 		case <-dc.LoggedOut():
 			close(idleCh)
+			<-errCh
 			return fmt.Errorf("downstream connection closed")
 		}
-		close(idleCh)
 	}
 }
