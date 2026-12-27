@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"os"
+	"strings"
 	"time"
 
 	"codeberg.org/emersion/go-scfg"
@@ -149,6 +151,9 @@ func loadConfig(path string) (*Config, error) {
 	}{{"upstream", &c.Upstream}, {"downstream", &c.Downstream}} {
 		if s.server.Address == "" {
 			return nil, fmt.Errorf("%v: missing address", s.name)
+		}
+		if _, _, err := net.SplitHostPort(s.server.Address); err != nil {
+			s.server.Address = net.JoinHostPort(strings.Trim(s.server.Address, "[]"), "993")
 		}
 		if s.server.Username == "" {
 			return nil, fmt.Errorf("%v: missing username", s.name)
