@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"time"
@@ -15,29 +16,6 @@ import (
 // pollInterval is how often the upstream mailbox is polled when the server
 // does not support IDLE.
 const pollInterval = 30 * time.Second
-
-func fetchForEach(c *imapclient.Client, uids imap.UIDSet, options *imap.FetchOptions, f func(message *imapclient.FetchMessageBuffer) error) error {
-	cmd := c.Fetch(uids, options)
-	var ferr error
-	for {
-		data := cmd.Next()
-		if data == nil {
-			break
-		}
-		msg, err := data.Collect()
-		if err != nil {
-			cmd.Close()
-			return err
-		}
-		if ferr == nil {
-			ferr = f(msg)
-		}
-	}
-	if err := cmd.Close(); ferr == nil {
-		ferr = err
-	}
-	return ferr
-}
 
 func remove(c *imapclient.Client, uids []imap.UID) error {
 	if len(uids) == 0 {
@@ -58,20 +36,59 @@ func remove(c *imapclient.Client, uids []imap.UID) error {
 	return c.Expunge().Close()
 }
 
-func appendMessage(c *imapclient.Client, mailbox string, flags []imap.Flag, date time.Time, body []byte) error {
-	cmd := c.Append(mailbox, int64(len(body)), &imap.AppendOptions{
+// appendMessage streams a message to the mailbox. The caller must Wait for
+// the returned command.
+func appendMessage(c *imapclient.Client, mailbox string, flags []imap.Flag, date time.Time, size int64, r io.Reader) (*imapclient.AppendCommand, error) {
+	cmd := c.Append(mailbox, size, &imap.AppendOptions{
 		Flags: flags,
 		Time:  date,
 	})
-	if _, err := cmd.Write(body); err != nil {
+	if _, err := io.Copy(cmd, r); err != nil {
 		cmd.Close()
-		return err
+		return nil, err
 	}
 	if err := cmd.Close(); err != nil {
-		return err
+		return nil, err
 	}
-	_, err := cmd.Wait()
-	return err
+	return cmd, nil
+}
+
+// readErrReader records the error of the underlying reader, to tell
+// upstream read errors from downstream write errors.
+type readErrReader struct {
+	r   io.Reader
+	err error
+}
+
+func (r *readErrReader) Read(p []byte) (int, error) {
+	n, err := r.r.Read(p)
+	if err != nil && err != io.EOF {
+		r.err = err
+	}
+	return n, err
+}
+
+// fetchBody starts fetching the body of a message. The caller must Close the
+// returned command after reading the body. The body is nil if the message
+// does not exist anymore.
+func fetchBody(c *imapclient.Client, uid imap.UID, section *imap.FetchItemBodySection) (*imapclient.FetchCommand, imap.LiteralReader) {
+	cmd := c.Fetch(imap.UIDSetNum(uid), &imap.FetchOptions{
+		UID:         true,
+		BodySection: []*imap.FetchItemBodySection{section},
+	})
+	msg := cmd.Next()
+	if msg == nil {
+		return cmd, nil
+	}
+	for {
+		item := msg.Next()
+		if item == nil {
+			return cmd, nil
+		}
+		if body, ok := item.(imapclient.FetchItemDataBodySection); ok && body.Literal != nil {
+			return cmd, body.Literal
+		}
+	}
 }
 
 type Config struct {
@@ -196,7 +213,6 @@ func run(c *Config, state *State) error {
 		UID:          true,
 		Flags:        true,
 		InternalDate: true,
-		BodySection:  []*imap.FetchItemBodySection{bodySection},
 	}
 
 	for {
@@ -223,8 +239,12 @@ func run(c *Config, state *State) error {
 				logOut.Printf("processing upstream messages %v", uids)
 			}
 
+			msgs, err := uc.Fetch(uids, options).Collect()
+			if err != nil {
+				return fmt.Errorf("fetching upstream messages: %v", err)
+			}
 			var removeUIDs []imap.UID
-			err := fetchForEach(uc, uids, options, func(msg *imapclient.FetchMessageBuffer) error {
+			for _, msg := range msgs {
 				if c.verbose {
 					logOut.Printf("appending message %v to downstream", msg.UID)
 				}
@@ -234,23 +254,38 @@ func run(c *Config, state *State) error {
 						state.lastUID = msg.UID
 					}
 				}
-				if err := appendMessage(dc, c.downstreamFolder, msg.Flags, msg.InternalDate, msg.FindBodySection(bodySection)); err != nil {
+				fetch, literal := fetchBody(uc, msg.UID, bodySection)
+				if literal == nil {
+					if err := fetch.Close(); err != nil {
+						return fmt.Errorf("fetching upstream message: %v", err)
+					}
+					handled()
+					continue
+				}
+				body := &readErrReader{r: literal}
+				cmd, err := appendMessage(dc, c.downstreamFolder, msg.Flags, msg.InternalDate, literal.Size(), body)
+				if body.err != nil {
+					return fmt.Errorf("fetching upstream message: %v", body.err)
+				}
+				if err != nil {
+					return fmt.Errorf("appending message to downstream: %v", err)
+				}
+				if err := fetch.Close(); err != nil {
+					return fmt.Errorf("fetching upstream message: %v", err)
+				}
+				if _, err := cmd.Wait(); err != nil {
 					if dc.State() == imap.ConnStateLogout {
 						return fmt.Errorf("appending message to downstream: %v", err)
 					}
 					logErr.Printf("appending message %v to downstream: %v", msg.UID, err)
 					state.failed[msg.UID] = true
 					handled()
-					return nil
+					continue
 				}
 				handled()
 				if c.move {
 					removeUIDs = append(removeUIDs, msg.UID)
 				}
-				return nil
-			})
-			if err != nil {
-				return fmt.Errorf("fetching upstream messages: %v", err)
 			}
 			if err := remove(uc, removeUIDs); err != nil {
 				return fmt.Errorf("deleting upstream messages: %v", err)
