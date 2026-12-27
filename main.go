@@ -21,12 +21,16 @@ func fetchForEach(c *client.Client, start int, end int, fetchItems []imap.FetchI
 	go func() {
 		done <- c.Fetch(&set, fetchItems, m)
 	}()
+	var ferr error
 	for msg := range m {
-		if err := f(msg); err != nil {
-			return err
+		if ferr == nil {
+			ferr = f(msg)
 		}
 	}
-	return <-done
+	if err := <-done; ferr == nil {
+		ferr = err
+	}
+	return ferr
 }
 
 func remove(c *client.Client, q ...int) error {
@@ -187,6 +191,9 @@ func run(c *Config) error {
 					logOut.Printf("appending message %v to downstream", int(msg.SeqNum))
 				}
 				if err := dc.Append(c.downstreamFolder, msg.Flags, msg.InternalDate, msg.GetBody(bodySection)); err != nil {
+					if dc.State() == imap.LogoutState {
+						return fmt.Errorf("appending message to downstream: %v", err)
+					}
 					logErr.Printf("appending message to downstream: %v", err)
 					return nil
 				}
@@ -229,6 +236,9 @@ func run(c *Config) error {
 				return err
 			}
 		case <-updateCh:
+		case <-dc.LoggedOut():
+			close(idleCh)
+			return fmt.Errorf("downstream connection closed")
 		}
 		close(idleCh)
 	}
