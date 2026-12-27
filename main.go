@@ -1,7 +1,6 @@
 package main
 
 import (
-	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -165,11 +164,7 @@ func main() {
 }
 
 func run(c *Config, state *State) error {
-	dc, err := imapclient.DialTLS(c.downstreamURL, &imapclient.Options{
-		TLSConfig: &tls.Config{
-			InsecureSkipVerify: true,
-		},
-	})
+	dc, err := imapclient.DialTLS(c.downstreamURL, nil)
 	if err != nil {
 		return fmt.Errorf("dialing downstream: %v", err)
 	}
@@ -187,9 +182,6 @@ func run(c *Config, state *State) error {
 
 	updates := make(chan struct{}, 1)
 	uc, err := imapclient.DialTLS(c.upstreamURL, &imapclient.Options{
-		TLSConfig: &tls.Config{
-			InsecureSkipVerify: true,
-		},
 		UnilateralDataHandler: &imapclient.UnilateralDataHandler{
 			Mailbox: func(data *imapclient.UnilateralDataMailbox) {
 				if data.NumMessages == nil {
