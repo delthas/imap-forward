@@ -18,6 +18,9 @@ import (
 // does not support IDLE.
 const pollInterval = 30 * time.Second
 
+// flagRecent is not defined by go-imap v2, as it was removed in IMAP4rev2.
+const flagRecent imap.Flag = "\\Recent"
+
 func remove(c *imapclient.Client, uids []imap.UID) error {
 	if len(uids) == 0 {
 		return nil
@@ -35,6 +38,19 @@ func remove(c *imapclient.Client, uids []imap.UID) error {
 		return c.UIDExpunge(set).Close()
 	}
 	return c.Expunge().Close()
+}
+
+// appendFlags returns the flags of an upstream message that can be set on
+// the appended message. \Recent cannot be set by clients, and \Deleted only
+// marks the upstream message for removal.
+func appendFlags(flags []imap.Flag) []imap.Flag {
+	var r []imap.Flag
+	for _, f := range flags {
+		if f != flagRecent && f != imap.FlagDeleted {
+			r = append(r, f)
+		}
+	}
+	return r
 }
 
 // appendMessage streams a message to the mailbox. The caller must Wait for
@@ -272,7 +288,7 @@ func run(c *Config, state *State) error {
 					continue
 				}
 				body := &readErrReader{r: literal}
-				cmd, err := appendMessage(dc, c.downstreamFolder, msg.Flags, msg.InternalDate, literal.Size(), body)
+				cmd, err := appendMessage(dc, c.downstreamFolder, appendFlags(msg.Flags), msg.InternalDate, literal.Size(), body)
 				// finish reading the message before sending other upstream
 				// commands, even if the append failed
 				fetchErr := fetch.Close()
