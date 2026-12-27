@@ -18,6 +18,13 @@ import (
 // does not support IDLE.
 const pollInterval = 30 * time.Second
 
+// Delays between reconnection attempts: doubled after each failure, and reset
+// once a connection reaches the sync loop.
+const (
+	minRetryDelay = time.Minute
+	maxRetryDelay = time.Hour
+)
+
 // flagRecent is not defined by go-imap v2, as it was removed in IMAP4rev2.
 const flagRecent imap.Flag = "\\Recent"
 
@@ -166,6 +173,8 @@ type State struct {
 	lastUID imap.UID
 	// failed holds the upstream UIDs that downstream refused.
 	failed map[imap.UID]bool
+	// synced is set once the last connection reached the sync loop.
+	synced bool
 }
 
 var logOut = log.New(os.Stdout, "", 0)
@@ -180,14 +189,22 @@ func main() {
 	}
 
 	var state State
+	delay := minRetryDelay
 	for {
+		state.synced = false
 		err := run(c, &state)
-		if err != nil {
-			logErr.Println(err)
-		} else {
+		if err == nil {
 			break
 		}
-		time.Sleep(1 * time.Minute)
+		if !c.Sync {
+			logErr.Fatal(err)
+		}
+		if state.synced {
+			delay = minRetryDelay
+		}
+		logErr.Printf("%v (retrying in %v)", err, delay)
+		time.Sleep(delay)
+		delay = min(delay*2, maxRetryDelay)
 	}
 }
 
@@ -242,6 +259,7 @@ func run(c *Config, state *State) error {
 		state.lastUID = 0
 		state.failed = make(map[imap.UID]bool)
 	}
+	state.synced = true
 
 	bodySection := &imap.FetchItemBodySection{
 		Peek: true,
