@@ -1,6 +1,6 @@
 module github.com/delthas/imap-forward
 
-go 1.17
+go 1.21
 
 require github.com/emersion/go-imap v1.2.1
 
