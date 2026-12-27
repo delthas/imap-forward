@@ -9,6 +9,7 @@ import (
 	"os"
 	"time"
 
+	"codeberg.org/emersion/go-scfg"
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
 )
@@ -107,18 +108,55 @@ func fetchBody(c *imapclient.Client, uid imap.UID, section *imap.FetchItemBodySe
 	}
 }
 
+type Server struct {
+	Address  string `scfg:"address"`
+	Username string `scfg:"username"`
+	Password string `scfg:"password"`
+	Folder   string `scfg:"folder"`
+}
+
 type Config struct {
-	upstreamURL        string
-	upstreamUsername   string
-	upstreamPassword   string
-	upstreamFolder     string
-	downstreamURL      string
-	downstreamUsername string
-	downstreamPassword string
-	downstreamFolder   string
-	sync               bool
-	move               bool
-	verbose            bool
+	Upstream   Server `scfg:"upstream"`
+	Downstream Server `scfg:"downstream"`
+	// Sync continuously syncs mails rather than copying once.
+	Sync bool `scfg:"sync"`
+	// Move moves messages instead of copying them.
+	Move bool `scfg:"move"`
+	// Verbose prints debug logs to stdout.
+	Verbose bool `scfg:"verbose"`
+}
+
+func loadConfig(path string) (*Config, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var c Config
+	if err := scfg.NewDecoder(f).Decode(&c); err != nil {
+		return nil, err
+	}
+	for _, s := range []struct {
+		name   string
+		server *Server
+	}{{"upstream", &c.Upstream}, {"downstream", &c.Downstream}} {
+		if s.server.Address == "" {
+			return nil, fmt.Errorf("%v: missing address", s.name)
+		}
+		if s.server.Username == "" {
+			return nil, fmt.Errorf("%v: missing username", s.name)
+		}
+		if s.server.Password == "" {
+			return nil, fmt.Errorf("%v: missing password", s.name)
+		}
+	}
+	if c.Upstream.Folder == "" {
+		c.Upstream.Folder = "INBOX"
+	}
+	if c.Downstream.Folder == "" {
+		c.Downstream.Folder = c.Upstream.Folder
+	}
+	return &c, nil
 }
 
 // State is kept across reconnections.
@@ -134,26 +172,16 @@ var logOut = log.New(os.Stdout, "", 0)
 var logErr = log.New(os.Stderr, "err: ", 0)
 
 func main() {
-	var c Config
-	flag.StringVar(&c.upstreamURL, "upstream-url", "", "upstream server url")
-	flag.StringVar(&c.upstreamUsername, "upstream-username", "", "upstream server username")
-	flag.StringVar(&c.upstreamPassword, "upstream-password", "", "upstream server password")
-	flag.StringVar(&c.upstreamFolder, "upstream-folder", "INBOX", "upstream folder")
-	flag.StringVar(&c.downstreamURL, "downstream-url", "", "downstream server url")
-	flag.StringVar(&c.downstreamUsername, "downstream-username", "", "downstream server username")
-	flag.StringVar(&c.downstreamPassword, "downstream-password", "", "downstream server password")
-	flag.StringVar(&c.downstreamFolder, "downstream-folder", "", "downstream folder (defaults to upstream folder)")
-	flag.BoolVar(&c.sync, "sync", false, "continuously sync mails rather than copying once")
-	flag.BoolVar(&c.move, "move", false, "move existing messages instead of copying")
-	flag.BoolVar(&c.verbose, "verbose", false, "print debug logs to stdout")
+	configPath := flag.String("config", "imap-forward.scfg", "path to the configuration file")
 	flag.Parse()
-	if c.downstreamFolder == "" {
-		c.downstreamFolder = c.upstreamFolder
+	c, err := loadConfig(*configPath)
+	if err != nil {
+		logErr.Fatalf("loading configuration: %v", err)
 	}
 
 	var state State
 	for {
-		err := run(&c, &state)
+		err := run(c, &state)
 		if err != nil {
 			logErr.Println(err)
 		} else {
@@ -164,30 +192,30 @@ func main() {
 }
 
 func run(c *Config, state *State) error {
-	dc, err := imapclient.DialTLS(c.downstreamURL, nil)
+	dc, err := imapclient.DialTLS(c.Downstream.Address, nil)
 	if err != nil {
 		return fmt.Errorf("dialing downstream: %v", err)
 	}
 	defer dc.Close()
 	defer dc.Logout()
-	if err := dc.Login(c.downstreamUsername, c.downstreamPassword).Wait(); err != nil {
+	if err := dc.Login(c.Downstream.Username, c.Downstream.Password).Wait(); err != nil {
 		return fmt.Errorf("login to downstream: %v", err)
 	}
 	// select the mailbox to check if it exists; if it does not, create it.
-	if _, err := dc.Select(c.downstreamFolder, &imap.SelectOptions{ReadOnly: true}).Wait(); err != nil {
-		if err := dc.Create(c.downstreamFolder, nil).Wait(); err != nil {
+	if _, err := dc.Select(c.Downstream.Folder, &imap.SelectOptions{ReadOnly: true}).Wait(); err != nil {
+		if err := dc.Create(c.Downstream.Folder, nil).Wait(); err != nil {
 			return fmt.Errorf("creating downstream mailbox: %v", err)
 		}
 	}
 
 	updates := make(chan struct{}, 1)
-	uc, err := imapclient.DialTLS(c.upstreamURL, &imapclient.Options{
+	uc, err := imapclient.DialTLS(c.Upstream.Address, &imapclient.Options{
 		UnilateralDataHandler: &imapclient.UnilateralDataHandler{
 			Mailbox: func(data *imapclient.UnilateralDataMailbox) {
 				if data.NumMessages == nil {
 					return
 				}
-				if c.verbose {
+				if c.Verbose {
 					logOut.Printf("upstream now has %v messages", *data.NumMessages)
 				}
 				select {
@@ -202,10 +230,10 @@ func run(c *Config, state *State) error {
 	}
 	defer uc.Close()
 	defer uc.Logout()
-	if err := uc.Login(c.upstreamUsername, c.upstreamPassword).Wait(); err != nil {
+	if err := uc.Login(c.Upstream.Username, c.Upstream.Password).Wait(); err != nil {
 		return fmt.Errorf("login to upstream: %v", err)
 	}
-	mbox, err := uc.Select(c.upstreamFolder, &imap.SelectOptions{ReadOnly: !c.move}).Wait()
+	mbox, err := uc.Select(c.Upstream.Folder, &imap.SelectOptions{ReadOnly: !c.Move}).Wait()
 	if err != nil {
 		return fmt.Errorf("selecting upstream mailbox: %v", err)
 	}
@@ -226,7 +254,7 @@ func run(c *Config, state *State) error {
 
 	for {
 		criteria := &imap.SearchCriteria{}
-		if !c.move {
+		if !c.Move {
 			var after imap.UIDSet
 			after.AddRange(state.lastUID+1, 0)
 			criteria.UID = []imap.UIDSet{after}
@@ -244,7 +272,7 @@ func run(c *Config, state *State) error {
 		}
 
 		if len(uids) > 0 {
-			if c.verbose {
+			if c.Verbose {
 				logOut.Printf("processing upstream messages %v", uids)
 			}
 
@@ -262,12 +290,12 @@ func run(c *Config, state *State) error {
 				return err
 			}
 			for _, msg := range msgs {
-				if c.verbose {
+				if c.Verbose {
 					logOut.Printf("appending message %v to downstream", msg.UID)
 				}
 				// only skip the message after a reconnection once it is handled
 				handled := func() {
-					if !c.move && msg.UID > state.lastUID {
+					if !c.Move && msg.UID > state.lastUID {
 						state.lastUID = msg.UID
 					}
 				}
@@ -280,7 +308,7 @@ func run(c *Config, state *State) error {
 					continue
 				}
 				body := &readErrReader{r: literal}
-				cmd, err := appendMessage(dc, c.downstreamFolder, appendFlags(msg.Flags), msg.InternalDate, literal.Size(), body)
+				cmd, err := appendMessage(dc, c.Downstream.Folder, appendFlags(msg.Flags), msg.InternalDate, literal.Size(), body)
 				// finish reading the message before sending other upstream
 				// commands, even if the append failed
 				fetchErr := fetch.Close()
@@ -305,18 +333,18 @@ func run(c *Config, state *State) error {
 					continue
 				}
 				handled()
-				if c.move {
+				if c.Move {
 					removeUIDs = append(removeUIDs, msg.UID)
 				}
 			}
 			if err := remove(uc, removeUIDs); err != nil {
 				return fmt.Errorf("deleting upstream messages: %v", err)
 			}
-			if c.verbose {
+			if c.Verbose {
 				logOut.Printf("processed upstream messages")
 			}
 		}
-		if !c.sync {
+		if !c.Sync {
 			return nil
 		}
 		if !uc.Caps().Has(imap.CapIdle) {

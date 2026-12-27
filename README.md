@@ -6,15 +6,34 @@ It supports copying the messages as a one-time operation, or as a daemon (using 
 
 ## Usage
 
-To copy messages from inbox `foo@example.com` to `bar@other.example.com` once:
+imap-forward reads its configuration from `imap-forward.scfg` in the current directory, or from the file passed with `-config`:
 ```shell
-imap-forward -upstream-url example.com:993 -upstream-username foo@example.com -upstream-password himom -downstream-url other.example.com:993 -downstream-username bar@other.example.com -downstream-password hidad
+imap-forward -config /path/to/imap-forward.scfg
 ```
 
-To continuously move/forward messages from inbox `foo@example.com` to `bar@other.example.com`:
-```shell
-imap-forward -upstream-url example.com:993 -upstream-username foo@example.com -upstream-password himom -downstream-url other.example.com:993 -downstream-username bar@other.example.com -downstream-password hidad -move -sync
+To copy messages from inbox `foo@example.com` to `bar@other.example.com` once:
 ```
+upstream {
+    address example.com:993
+    username foo@example.com
+    password himom
+}
+downstream {
+    address other.example.com:993
+    username bar@other.example.com
+    password hidad
+}
+```
+
+The `folder` directive selects the upstream folder (default: `INBOX`) and the downstream folder (default: the upstream folder).
+
+To continuously move/forward messages instead, add:
+```
+move true
+sync true
+```
+
+`verbose true` prints debug logs to stdout.
 
 ## Acknowledgements
 
