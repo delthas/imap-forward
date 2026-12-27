@@ -2,7 +2,13 @@
 
 A simple tool that copies/moves messages from one IMAP mailbox (folder) to another.
 
-It supports copying the messages as a one-time operation, or as a daemon (using IDLE for low-latency syncing).
+It supports copying the messages as a one-time operation, or continuously as a daemon.
+
+## Install
+
+```shell
+go install github.com/delthas/imap-forward@latest
+```
 
 ## Usage
 
@@ -14,16 +20,18 @@ imap-forward -config /path/to/imap-forward.scfg
 To copy messages from inbox `foo@example.com` to `bar@other.example.com` once:
 ```
 upstream {
-    address example.com:993
+    address example.com
     username foo@example.com
     password himom
 }
 downstream {
-    address other.example.com:993
+    address other.example.com
     username bar@other.example.com
     password hidad
 }
 ```
+
+Servers are connected to over TLS; `address` defaults to port 993.
 
 The `folder` directive selects the upstream folder (default: `INBOX`) and the downstream folder (default: the upstream folder).
 
@@ -37,7 +45,7 @@ sync true
 
 ## Acknowledgements
 
-This is just 200 LoC over [go-imap](https://github.com/emersion/go-imap) ;)
+This is built on [go-imap](https://github.com/emersion/go-imap) ;)
 
 ## License
 
