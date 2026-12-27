@@ -9,47 +9,76 @@ import (
 	"sync"
 	"time"
 
-	"github.com/emersion/go-imap"
-	"github.com/emersion/go-imap/client"
+	"github.com/emersion/go-imap/v2"
+	"github.com/emersion/go-imap/v2/imapclient"
 )
 
-func fetchForEach(c *client.Client, start int, end int, fetchItems []imap.FetchItem, f func(message *imap.Message) error) error {
+// pollInterval is how often the upstream mailbox is polled when the server
+// does not support IDLE.
+const pollInterval = 30 * time.Second
+
+func fetchForEach(c *imapclient.Client, start int, end int, options *imap.FetchOptions, f func(message *imapclient.FetchMessageBuffer) error) error {
 	var set imap.SeqSet
 	set.AddRange(uint32(start), uint32(end))
-	m := make(chan *imap.Message, end-start)
-	done := make(chan error, 1)
-	go func() {
-		done <- c.Fetch(&set, fetchItems, m)
-	}()
+	cmd := c.Fetch(set, options)
 	var ferr error
-	for msg := range m {
+	for {
+		data := cmd.Next()
+		if data == nil {
+			break
+		}
+		msg, err := data.Collect()
+		if err != nil {
+			cmd.Close()
+			return err
+		}
 		if ferr == nil {
 			ferr = f(msg)
 		}
 	}
-	if err := <-done; ferr == nil {
+	if err := cmd.Close(); ferr == nil {
 		ferr = err
 	}
 	return ferr
 }
 
-func remove(c *client.Client, q ...int) error {
+func remove(c *imapclient.Client, q ...int) (int, error) {
 	if len(q) == 0 {
-		return nil
+		return 0, nil
 	}
 	var set imap.SeqSet
 	for _, v := range q {
 		set.AddNum(uint32(v))
 	}
-	item := imap.FormatFlagsOp(imap.AddFlags, true)
-	flags := []interface{}{imap.DeletedFlag}
-	if err := c.Store(&set, item, flags, nil); err != nil {
+	flags := &imap.StoreFlags{
+		Op:     imap.StoreFlagsAdd,
+		Silent: true,
+		Flags:  []imap.Flag{imap.FlagDeleted},
+	}
+	if err := c.Store(set, flags, nil).Close(); err != nil {
+		return 0, err
+	}
+	expunged, err := c.Expunge().Collect()
+	if err != nil {
+		return 0, err
+	}
+	return len(expunged), nil
+}
+
+func appendMessage(c *imapclient.Client, mailbox string, flags []imap.Flag, date time.Time, body []byte) error {
+	cmd := c.Append(mailbox, int64(len(body)), &imap.AppendOptions{
+		Flags: flags,
+		Time:  date,
+	})
+	if _, err := cmd.Write(body); err != nil {
+		cmd.Close()
 		return err
 	}
-	if err := c.Expunge(nil); err != nil {
+	if err := cmd.Close(); err != nil {
 		return err
 	}
-	return nil
+	_, err := cmd.Wait()
+	return err
 }
 
 type Config struct {
@@ -74,7 +103,7 @@ func main() {
 	flag.StringVar(&c.upstreamURL, "upstream-url", "", "upstream server url")
 	flag.StringVar(&c.upstreamUsername, "upstream-username", "", "upstream server username")
 	flag.StringVar(&c.upstreamPassword, "upstream-password", "", "upstream server password")
-	flag.StringVar(&c.upstreamFolder, "upstream-folder", imap.InboxName, "upstream folder")
+	flag.StringVar(&c.upstreamFolder, "upstream-folder", "INBOX", "upstream folder")
 	flag.StringVar(&c.downstreamURL, "downstream-url", "", "downstream server url")
 	flag.StringVar(&c.downstreamUsername, "downstream-username", "", "downstream server username")
 	flag.StringVar(&c.downstreamPassword, "downstream-password", "", "downstream server password")
@@ -99,75 +128,78 @@ func main() {
 }
 
 func run(c *Config) error {
-	dc, err := client.DialTLS(c.downstreamURL, &tls.Config{
-		InsecureSkipVerify: true,
+	dc, err := imapclient.DialTLS(c.downstreamURL, &imapclient.Options{
+		TLSConfig: &tls.Config{
+			InsecureSkipVerify: true,
+		},
 	})
 	if err != nil {
 		return fmt.Errorf("dialing downstream: %v", err)
 	}
+	defer dc.Close()
 	defer dc.Logout()
-	if err := dc.Login(c.downstreamUsername, c.downstreamPassword); err != nil {
+	if err := dc.Login(c.downstreamUsername, c.downstreamPassword).Wait(); err != nil {
 		return fmt.Errorf("login to downstream: %v", err)
 	}
 	// select the mailbox to check if it exists; if it does not, create it.
-	if _, err := dc.Select(c.downstreamFolder, true); err != nil {
-		if err := dc.Create(c.downstreamFolder); err != nil {
+	if _, err := dc.Select(c.downstreamFolder, &imap.SelectOptions{ReadOnly: true}).Wait(); err != nil {
+		if err := dc.Create(c.downstreamFolder, nil).Wait(); err != nil {
 			return fmt.Errorf("creating downstream mailbox: %v", err)
 		}
-	}
-
-	uc, err := client.DialTLS(c.upstreamURL, &tls.Config{
-		InsecureSkipVerify: true,
-	})
-	if err != nil {
-		return fmt.Errorf("dialing upstream: %v", err)
-	}
-	defer uc.Logout()
-	if err := uc.Login(c.upstreamUsername, c.upstreamPassword); err != nil {
-		return fmt.Errorf("login to upstream: %v", err)
-	}
-	mbox, err := uc.Select(c.upstreamFolder, !c.move)
-	if err != nil {
-		return fmt.Errorf("selecting upstream mailbox: %v", err)
 	}
 
 	updateCond := sync.Cond{
 		L: &sync.Mutex{},
 	}
-	updates := make(chan client.Update, 64)
-	updatesClose := make(chan struct{}, 1)
-	uc.Updates = updates
-	defer close(updatesClose)
 	defer updateCond.Broadcast()
 
 	lastCount := 0
-	newCount := int(mbox.Messages)
+	newCount := 0
 
-	go func() {
-		for {
-			select {
-			case update := <-updates:
+	uc, err := imapclient.DialTLS(c.upstreamURL, &imapclient.Options{
+		TLSConfig: &tls.Config{
+			InsecureSkipVerify: true,
+		},
+		UnilateralDataHandler: &imapclient.UnilateralDataHandler{
+			Mailbox: func(data *imapclient.UnilateralDataMailbox) {
+				if data.NumMessages == nil {
+					return
+				}
 				updateCond.L.Lock()
-				switch update := update.(type) {
-				case *client.MailboxUpdate:
-					newCount = int(update.Mailbox.Messages)
-					if c.verbose {
-						logOut.Printf("adding messages: upstream now has %v messages", newCount)
-					}
-				case *client.ExpungeUpdate:
-					lastCount--
-					newCount--
-					if c.verbose {
-						logOut.Printf("removing message: upstream now has %v messages", newCount)
-					}
+				newCount = int(*data.NumMessages)
+				if c.verbose {
+					logOut.Printf("adding messages: upstream now has %v messages", newCount)
 				}
 				updateCond.Broadcast()
 				updateCond.L.Unlock()
-			case <-updatesClose:
-				return
-			}
-		}
-	}()
+			},
+			Expunge: func(seqNum uint32) {
+				updateCond.L.Lock()
+				lastCount--
+				newCount--
+				if c.verbose {
+					logOut.Printf("removing message: upstream now has %v messages", newCount)
+				}
+				updateCond.Broadcast()
+				updateCond.L.Unlock()
+			},
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("dialing upstream: %v", err)
+	}
+	defer uc.Close()
+	defer uc.Logout()
+	if err := uc.Login(c.upstreamUsername, c.upstreamPassword).Wait(); err != nil {
+		return fmt.Errorf("login to upstream: %v", err)
+	}
+	mbox, err := uc.Select(c.upstreamFolder, &imap.SelectOptions{ReadOnly: !c.move}).Wait()
+	if err != nil {
+		return fmt.Errorf("selecting upstream mailbox: %v", err)
+	}
+	updateCond.L.Lock()
+	newCount = int(mbox.NumMessages)
+	updateCond.L.Unlock()
 
 	for {
 		updateCond.L.Lock()
@@ -180,18 +212,22 @@ func run(c *Config) error {
 				logOut.Printf("processing upstream messages %v to %v", lastCountLocal+1, newCountLocal)
 			}
 
-			bodySection := &imap.BodySectionName{
+			bodySection := &imap.FetchItemBodySection{
 				Peek: true,
 			}
-			items := []imap.FetchItem{imap.FetchFlags, imap.FetchInternalDate, imap.FetchRFC822Size, imap.FetchEnvelope, imap.FetchBody, bodySection.FetchItem()}
+			options := &imap.FetchOptions{
+				Flags:        true,
+				InternalDate: true,
+				BodySection:  []*imap.FetchItemBodySection{bodySection},
+			}
 
 			var removeIDs []int
-			err := fetchForEach(uc, lastCountLocal+1, newCountLocal, items, func(msg *imap.Message) error {
+			err := fetchForEach(uc, lastCountLocal+1, newCountLocal, options, func(msg *imapclient.FetchMessageBuffer) error {
 				if c.verbose {
 					logOut.Printf("appending message %v to downstream", int(msg.SeqNum))
 				}
-				if err := dc.Append(c.downstreamFolder, msg.Flags, msg.InternalDate, msg.GetBody(bodySection)); err != nil {
-					if dc.State() == imap.LogoutState {
+				if err := appendMessage(dc, c.downstreamFolder, msg.Flags, msg.InternalDate, msg.FindBodySection(bodySection)); err != nil {
+					if dc.State() == imap.ConnStateLogout {
 						return fmt.Errorf("appending message to downstream: %v", err)
 					}
 					logErr.Printf("appending message to downstream: %v", err)
@@ -208,9 +244,14 @@ func run(c *Config) error {
 			updateCond.L.Lock()
 			lastCount = newCountLocal
 			updateCond.L.Unlock()
-			if err := remove(uc, removeIDs...); err != nil {
+			removed, err := remove(uc, removeIDs...)
+			if err != nil {
 				return fmt.Errorf("deleting upstream messages: %v", err)
 			}
+			updateCond.L.Lock()
+			lastCount -= removed
+			newCount -= removed
+			updateCond.L.Unlock()
 			if c.verbose {
 				logOut.Printf("processed upstream messages, upstream now has %v messages", newCountLocal)
 			}
@@ -218,12 +259,24 @@ func run(c *Config) error {
 		if !c.sync {
 			return nil
 		}
-		errCh := make(chan error, 1)
+		if !uc.Caps().Has(imap.CapIdle) {
+			select {
+			case <-time.After(pollInterval):
+			case <-uc.Closed():
+				return fmt.Errorf("upstream connection closed")
+			case <-dc.Closed():
+				return fmt.Errorf("downstream connection closed")
+			}
+			if err := uc.Noop().Wait(); err != nil {
+				return err
+			}
+			continue
+		}
+		idle, err := uc.Idle()
+		if err != nil {
+			return err
+		}
 		updateCh := make(chan struct{}, 1)
-		idleCh := make(chan struct{})
-		go func() {
-			errCh <- uc.Idle(idleCh, nil)
-		}()
 		go func() {
 			updateCond.L.Lock()
 			updateCond.Wait()
@@ -231,20 +284,20 @@ func run(c *Config) error {
 			updateCh <- struct{}{}
 		}()
 		select {
-		case err := <-errCh:
-			close(idleCh)
-			if err != nil {
-				return err
-			}
 		case <-updateCh:
-			close(idleCh)
-			if err := <-errCh; err != nil {
-				return err
-			}
-		case <-dc.LoggedOut():
-			close(idleCh)
-			<-errCh
+		case <-uc.Closed():
+			idle.Close()
+			return fmt.Errorf("upstream connection closed")
+		case <-dc.Closed():
+			idle.Close()
+			idle.Wait()
 			return fmt.Errorf("downstream connection closed")
+		}
+		if err := idle.Close(); err != nil {
+			return err
+		}
+		if err := idle.Wait(); err != nil {
+			return err
 		}
 	}
 }
