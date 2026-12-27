@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/tls"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -244,6 +245,14 @@ func run(c *Config, state *State) error {
 				return fmt.Errorf("fetching upstream messages: %v", err)
 			}
 			var removeUIDs []imap.UID
+			// remove the messages already appended before reconnecting, to
+			// avoid appending them again
+			fail := func(err error) error {
+				if err := remove(uc, removeUIDs); err != nil {
+					logErr.Printf("deleting upstream messages: %v", err)
+				}
+				return err
+			}
 			for _, msg := range msgs {
 				if c.verbose {
 					logOut.Printf("appending message %v to downstream", msg.UID)
@@ -257,26 +266,31 @@ func run(c *Config, state *State) error {
 				fetch, literal := fetchBody(uc, msg.UID, bodySection)
 				if literal == nil {
 					if err := fetch.Close(); err != nil {
-						return fmt.Errorf("fetching upstream message: %v", err)
+						return fail(fmt.Errorf("fetching upstream message: %v", err))
 					}
 					handled()
 					continue
 				}
 				body := &readErrReader{r: literal}
 				cmd, err := appendMessage(dc, c.downstreamFolder, msg.Flags, msg.InternalDate, literal.Size(), body)
+				// finish reading the message before sending other upstream
+				// commands, even if the append failed
+				fetchErr := fetch.Close()
 				if body.err != nil {
-					return fmt.Errorf("fetching upstream message: %v", body.err)
+					return fail(fmt.Errorf("fetching upstream message: %v", body.err))
 				}
 				if err != nil {
-					return fmt.Errorf("appending message to downstream: %v", err)
+					return fail(fmt.Errorf("appending message to downstream: %v", err))
 				}
-				if err := fetch.Close(); err != nil {
-					return fmt.Errorf("fetching upstream message: %v", err)
+				if fetchErr != nil {
+					return fail(fmt.Errorf("fetching upstream message: %v", fetchErr))
 				}
 				if _, err := cmd.Wait(); err != nil {
-					if dc.State() == imap.ConnStateLogout {
-						return fmt.Errorf("appending message to downstream: %v", err)
+					var imapErr *imap.Error
+					if !errors.As(err, &imapErr) {
+						return fail(fmt.Errorf("appending message to downstream: %v", err))
 					}
+					// the server refused the message, e.g. because it is malformed
 					logErr.Printf("appending message %v to downstream: %v", msg.UID, err)
 					state.failed[msg.UID] = true
 					handled()
